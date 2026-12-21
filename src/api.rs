@@ -153,7 +153,12 @@ impl Tv {
             };
             match res {
                 Ok(r) => {
+                    let status = r.status();
                     let text = r.text().map_err(|e| e.to_string())?;
+                    if !status.is_success() {
+                        let short: String = text.chars().take(160).collect();
+                        return Err(format!("HTTP {status}: {}", short.trim()));
+                    }
                     return Ok(text);
                 }
                 Err(e) => last_err = e,
@@ -176,8 +181,13 @@ impl Tv {
             };
             match res {
                 Ok(r) => {
-                    let ok = r.status().is_success();
+                    let status = r.status();
+                    let ok = status.is_success();
                     let text = r.text().map_err(|e| e.to_string())?;
+                    if !ok {
+                        let short: String = text.chars().take(160).collect();
+                        return Err(format!("HTTP {status}: {}", short.trim()));
+                    }
                     return if !text.is_empty() {
                         Ok(text)
                     } else if ok {

@@ -60,6 +60,7 @@ struct App {
     online: Option<bool>,
     last_poll: Instant,
     need_refresh: bool,
+    need_vol: bool,
 
     // pairing (Android TV only)
     pending: Option<PairPending>,
@@ -412,10 +413,17 @@ struct DecChannel {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct DecoderCfg {
-    source_id: String,
+    /// Which HDMI input (1-4) the external decoder is connected to.
+    decoder_hdmi: u8,
+    /// Entries on the TV's source list before "HDMI 1" (how many times to press Down).
+    list_offset: u32,
+    /// How many times to press Up after opening the source list (go to the top).
+    ups: u32,
+    hdmi_names: Vec<String>,
     switch_source: bool,
     press_ok: bool,
     delay_ms: u64,
+    ch_nextprev: bool,
     channels: Vec<DecChannel>,
 }
 
@@ -423,21 +431,56 @@ impl Default for DecoderCfg {
     fn default() -> Self {
         let ch = |n: &str, num: &str| DecChannel { name: n.into(), number: num.into() };
         Self {
-            source_id: "hdmi3".into(),
+            decoder_hdmi: 3,
+            list_offset: 1,
+            ups: 8,
+            hdmi_names: vec!["".into(), "".into(), "Dekoder".into(), "".into()],
             switch_source: true,
             press_ok: false,
             delay_ms: 500,
+            ch_nextprev: false,
             channels: vec![ch("TVP 1", "1"), ch("TVP 2", "2"), ch("Polsat", "3"), ch("TVN", "4")],
         }
     }
 }
 
+/// Switches the TV to HDMI `n` by pressing keys: Source, Up x `ups`, Down x (offset + n - 1), OK.
+/// (The Saphi OS API refuses to change the source directly, so we drive the on-screen menu.)
+fn switch_hdmi(tv: &Tv, n: u8, offset: u32, ups: u32) -> Result<(), String> {
+    let d = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
+    tv.run_command("source", None)?;
+    d(1500);
+    for _ in 0..ups {
+        tv.run_command("cursor_up", None)?;
+        d(150);
+    }
+    for _ in 0..(offset + n.saturating_sub(1) as u32) {
+        tv.run_command("cursor_down", None)?;
+        d(180);
+    }
+    d(250);
+    tv.run_command("confirm", None)?;
+    Ok(())
+}
+
 impl DecoderCfg {
     fn load() -> Self {
-        std::fs::read_to_string(DECODER_FILE)
+        let mut c: Self = std::fs::read_to_string(DECODER_FILE)
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        c.hdmi_names.resize(4, String::new());
+        c.decoder_hdmi = c.decoder_hdmi.clamp(1, 4);
+        c
+    }
+
+    fn hdmi_name(&self, n: u8) -> String {
+        let name = self.hdmi_names.get(n as usize - 1).map(|s| s.trim()).unwrap_or("");
+        if name.is_empty() {
+            format!("HDMI {n}")
+        } else {
+            format!("{n} · {name}")
+        }
     }
 
     fn save(&self) {
@@ -464,6 +507,7 @@ impl App {
             online: None,
             last_poll: Instant::now() - Duration::from_secs(60),
             need_refresh: false,
+            need_vol: false,
             pending: None,
             pin: String::new(),
             rgb: [255, 120, 40],
@@ -539,6 +583,9 @@ impl App {
                     Ok(text) => {
                         self.online = Some(true);
                         self.parse_status(&label, &text);
+                        if matches!(label.as_str(), "volume_up" | "volume_down" | "mute" | "volume_set") {
+                            self.need_vol = true;
+                        }
                         if silent {
                             continue;
                         }
@@ -657,7 +704,7 @@ impl App {
     fn header_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Philips TV").heading().strong());
+            ui.label(RichText::new("0707TV").heading().strong());
             let (col, txt) = match self.online {
                 Some(true) => (GREEN, "połączono"),
                 Some(false) => (RED, "brak połączenia"),
@@ -684,6 +731,58 @@ impl App {
                 self.apply_settings();
                 self.log.push(format!("Zapisano {}", api::SETTINGS_FILE));
             }
+        });
+    }
+
+    fn volume_ui(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let tsz = vec2(64.0, 44.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("GŁOŚNOŚĆ").size(11.0).color(MUTED).strong());
+            let (cur, max, muted) = self.st_volume.unwrap_or((0.0, 60.0, false));
+            let num = if self.st_volume.is_some() { format!("{cur:.0}") } else { "—".into() };
+            ui.label(
+                RichText::new(num)
+                    .size(26.0)
+                    .strong()
+                    .color(if muted { RED } else { TEXT }),
+            );
+            self.key_tile(ui, Glyph::VolUp, "", "volume_up", None, tsz);
+
+            let h = (ui.available_height() - 140.0).clamp(80.0, 420.0);
+            let (rect, resp) = ui.allocate_exact_size(vec2(36.0, h), Sense::click_and_drag());
+            let frac = (cur / max.max(1.0)).clamp(0.0, 1.0);
+            let p = ui.painter();
+            p.rect_filled(rect, 18.0, TILE);
+            let fill = Rect::from_min_max(pos2(rect.left(), rect.bottom() - rect.height() * frac), rect.right_bottom());
+            p.rect_filled(fill, 18.0, if muted { MUTED } else { ACCENT });
+            p.rect_stroke(rect, 18.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+            if resp.clicked() || resp.dragged() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let f = (1.0 - (pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+                    let v = (f * max).round();
+                    self.st_volume = Some((v, max, false));
+                    self.last_poll = Instant::now();
+                    if resp.drag_stopped() || resp.clicked() {
+                        let vi = v as i64;
+                        self.run_ex(&ctx, "volume_set", true, move |tv| {
+                            tv.post("audio/volume", &json!({"current": vi, "muted": false}))
+                        });
+                    }
+                }
+            } else if resp.drag_stopped() {
+                let vi = self.st_volume.map(|v| v.0 as i64).unwrap_or(0);
+                self.run_ex(&ctx, "volume_set", true, move |tv| {
+                    tv.post("audio/volume", &json!({"current": vi, "muted": false}))
+                });
+            }
+            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            drop(resp);
+
+            self.key_tile(ui, Glyph::VolDown, "", "volume_down", None, tsz);
+            self.key_tile(ui, Glyph::Mute, "", "mute", if muted { Some(RED) } else { None }, tsz);
+            ui.label(RichText::new("TV / dekoder").size(10.5).color(MUTED));
+            ui.label(RichText::new("(dźwięk z HDMI\nidzie przez TV)").size(10.0).color(MUTED));
         });
     }
 
@@ -867,6 +966,46 @@ impl App {
                 }
             }
         });
+
+        section(ui, "DIAGNOSTYKA I TRYB API");
+        ui.horizontal_wrapped(|ui| {
+            if pill(ui, "Sprawdź API Ambilight") {
+                self.show_log = true;
+                self.run(&ctx, "diagnostyka ambilight", |tv| {
+                    let mut out = String::new();
+                    for p in [
+                        "ambilight/power",
+                        "ambilight/mode",
+                        "ambilight/topology",
+                        "ambilight/currentconfiguration",
+                    ] {
+                        let r = match tv.get(p) {
+                            Ok(t) => t.trim().to_string(),
+                            Err(e) => format!("BŁĄD {e}"),
+                        };
+                        out.push_str(&format!("\n{p}: {r}"));
+                    }
+                    Ok(out)
+                });
+            }
+            for (l, mode) in [("Tryb: internal", "internal"), ("Tryb: manual", "manual"), ("Tryb: expert", "expert")] {
+                if pill(ui, l) {
+                    self.show_log = true;
+                    let m = mode.to_string();
+                    self.run(&ctx, &format!("ambilight/mode {mode}"), move |tv| {
+                        tv.post("ambilight/mode", &json!({"current": m}))
+                    });
+                }
+            }
+        });
+        ui.label(
+            RichText::new(
+                "Jeśli kafelki nie działają, użyj „Przełącz (klawisz)” u góry. „Sprawdź API” wypisze w logu, \
+                 co telewizor odpowiada na zapytania o Ambilight.",
+            )
+            .color(MUTED)
+            .size(12.5),
+        );
     }
 
     fn send_decoder_channel(&self, ctx: &egui::Context, name: &str, number: &str) {
@@ -876,10 +1015,10 @@ impl App {
         self.run(ctx, &label, move |tv| {
             let mut note = String::new();
             if cfg.switch_source {
-                if let Err(e) = tv.post("sources/current", &json!({"id": cfg.source_id})) {
+                if let Err(e) = switch_hdmi(&tv, cfg.decoder_hdmi, cfg.list_offset, cfg.ups) {
                     note = format!(" (zmiana źródła nie powiodła się: {e})");
                 }
-                std::thread::sleep(Duration::from_millis(1500));
+                std::thread::sleep(Duration::from_millis(2000));
             }
             for c in number.chars().filter(|c| c.is_ascii_digit()) {
                 tv.run_command(&format!("digit_{c}"), None)?;
@@ -899,9 +1038,9 @@ impl App {
         section(ui, "ŹRÓDŁO");
         ui.horizontal_wrapped(|ui| {
             if tile(ui, Glyph::Tv, "Na dekoder", sz, Some(ACCENT)).clicked() {
-                let id = self.dec.source_id.clone();
+                let (n, o, u) = (self.dec.decoder_hdmi, self.dec.list_offset, self.dec.ups);
                 self.run(&ctx, "źródło: dekoder", move |tv| {
-                    tv.post("sources/current", &json!({"id": id}))
+                    switch_hdmi(&tv, n, o, u).map(|_| format!("przełączono na HDMI {n}"))
                 });
             }
             self.key_tile(ui, Glyph::Source, "Menu źródeł", "source", None, sz);
@@ -912,18 +1051,21 @@ impl App {
             .show(ui, |ui| {
                 card(ui, |ui| {
                     let mut changed = false;
-                    ui.horizontal(|ui| {
-                        ui.label("Wejście (id):");
-                        changed |= ui
-                            .add(egui::TextEdit::singleline(&mut self.dec.source_id).desired_width(80.0))
-                            .changed();
-                        ui.label(RichText::new("np. hdmi3").color(MUTED));
-                    });
+                    ui.label(format!(
+                        "Dekoder jest na HDMI {} (zmiana: Zaawansowane → Wejścia HDMI)",
+                        self.dec.decoder_hdmi
+                    ));
                     changed |= ui
                         .checkbox(&mut self.dec.switch_source, "Przełączaj na dekoder przed wysłaniem numeru")
                         .changed();
                     changed |= ui
                         .checkbox(&mut self.dec.press_ok, "Naciśnij OK po numerze")
+                        .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut self.dec.ch_nextprev,
+                            "Kanał +/−: użyj klawiszy Następny/Poprzedni (zamiast Kanał góra/dół)",
+                        )
                         .changed();
                     ui.horizontal(|ui| {
                         ui.label("Przerwa między cyframi (ms):");
@@ -936,6 +1078,13 @@ impl App {
                     }
                 });
             });
+
+        section(ui, "KANAŁ GÓRA / DÓŁ");
+        row(ui, 2, sz.x, |ui| {
+            let (up, dn) = if self.dec.ch_nextprev { ("next", "previous") } else { ("channel_up", "channel_down") };
+            self.key_tile(ui, Glyph::ChUp, "Kanał +", up, Some(ACCENT), sz);
+            self.key_tile(ui, Glyph::ChDown, "Kanał −", dn, Some(ACCENT), sz);
+        });
 
         section(ui, "KANAŁY - własna lista (numery jak w dekoderze)");
         ui.horizontal(|ui| {
@@ -1031,14 +1180,15 @@ impl App {
 
     fn channels_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        section(ui, "ŹRÓDŁA (eksperymentalne - zależy od modelu)");
+        section(ui, "ŹRÓDŁA (makro klawiszy; ustawienia w Zaawansowane → Wejścia HDMI)");
         let sz = vec2(92.0, 56.0);
         ui.horizontal_wrapped(|ui| {
-            for (l, id) in [("HDMI 1", "hdmi1"), ("HDMI 2", "hdmi2"), ("HDMI 3", "hdmi3"), ("HDMI 4", "hdmi4")] {
-                if tile(ui, Glyph::Source, l, sz, None).clicked() {
-                    let id = id.to_string();
-                    self.run(&ctx, &format!("źródło {l}"), move |tv| {
-                        tv.post("sources/current", &json!({"id": id}))
+            for n in 1..=4u8 {
+                let l = self.dec.hdmi_name(n);
+                if tile(ui, Glyph::Source, &l, sz, None).clicked() {
+                    let (o, u) = (self.dec.list_offset, self.dec.ups);
+                    self.run(&ctx, &format!("źródło HDMI {n}"), move |tv| {
+                        switch_hdmi(&tv, n, o, u).map(|_| format!("przełączono na HDMI {n}"))
                     });
                 }
             }
@@ -1139,6 +1289,48 @@ impl App {
 
     fn advanced_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        section(ui, "WEJŚCIA HDMI");
+        card(ui, |ui| {
+            let mut changed = false;
+            egui::Grid::new("hdmi").num_columns(3).spacing([14.0, 8.0]).show(ui, |ui| {
+                for i in 0..4usize {
+                    ui.label(format!("HDMI {}", i + 1));
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.dec.hdmi_names[i])
+                                .desired_width(170.0)
+                                .hint_text("nazwa urządzenia"),
+                        )
+                        .changed();
+                    if ui.radio(self.dec.decoder_hdmi == i as u8 + 1, "dekoder").clicked() {
+                        self.dec.decoder_hdmi = i as u8 + 1;
+                        changed = true;
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Pozycji na liście źródeł przed HDMI 1:");
+                changed |= ui.add(egui::DragValue::new(&mut self.dec.list_offset).range(0..=10)).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Strzałek w górę po otwarciu listy:");
+                changed |= ui.add(egui::DragValue::new(&mut self.dec.ups).range(0..=15)).changed();
+            });
+            ui.label(
+                RichText::new(
+                    "Telewizor nie pozwala zmienić źródła przez API, więc program naciska: Źródło → strzałki w górę \
+                     (na początek listy) → strzałki w dół (pozycje przed HDMI 1 + numer HDMI − 1) → OK. \
+                     Jeśli ląduje na złym wejściu, popraw te dwie liczby. Gdy lista zawija się, ustaw strzałki w górę na 0.",
+                )
+                .color(MUTED)
+                .size(12.5),
+            );
+            if changed {
+                self.dec.save();
+            }
+        });
+
         section(ui, "POŁĄCZENIE");
         card(ui, |ui| {
             egui::Grid::new("adv").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
@@ -1268,6 +1460,10 @@ impl eframe::App for App {
             self.last_poll = Instant::now();
             self.refresh_all(ctx);
         }
+        if self.need_vol {
+            self.need_vol = false;
+            self.cmd_silent(ctx, "volume");
+        }
         ctx.request_repaint_after(Duration::from_secs(1));
     }
 
@@ -1294,6 +1490,11 @@ impl eframe::App for App {
                     let first_line = last.lines().next().unwrap_or("").to_string();
                     ui.label(RichText::new(first_line).color(MUTED).size(12.5));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("0707TV v{}", env!("CARGO_PKG_VERSION")))
+                                .color(MUTED)
+                                .size(12.0),
+                        );
                         let txt = if self.show_log { "Ukryj log" } else { "Log" };
                         if ui.small_button(txt).clicked() {
                             self.show_log = !self.show_log;
@@ -1324,6 +1525,18 @@ impl eframe::App for App {
                 });
         }
 
+        egui::Panel::right("volume")
+            .resizable(false)
+            .default_size(92.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::symmetric(10, 12)),
+            )
+            .show(ui, |ui| {
+                self.volume_ui(ui);
+            });
+
         egui::CentralPanel::default().show(ui, |ui| {
             self.tabs_ui(ui);
             ui.add_space(6.0);
@@ -1342,12 +1555,12 @@ impl eframe::App for App {
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([560.0, 860.0])
-            .with_min_inner_size([480.0, 560.0]),
+            .with_inner_size([660.0, 860.0])
+            .with_min_inner_size([560.0, 560.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "Philips TV - pilot",
+        "0707TV",
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
