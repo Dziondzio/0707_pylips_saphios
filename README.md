@@ -81,29 +81,6 @@ Kliknięcie kanału przełącza telewizor na wejście dekodera i wysyła numer c
 Przyciski Kanał góra/dół wysyłają klawisze kanałów; jeśli dekoder ich nie rozumie, zaznacz w zakładce Dekoder
 (Ustawienia dekodera) opcję użycia klawiszy Następny/Poprzedni.
 
-## Dodanie projektu na GitHuba (krok po kroku)
-
-1. Zaloguj się na https://github.com i kliknij **New repository**.
-2. Nazwa: `0707_pylips_saphios`, widoczność dowolna. **Nie** zaznaczaj opcji dodawania README.
-3. Na komputerze w folderze projektu:
-   ```
-   git init
-   git add .
-   git commit -m "0707TV 1.0.0"
-   git branch -M main
-   git remote add origin https://github.com/TWOJ_LOGIN/0707_pylips_saphios.git
-   git push -u origin main
-   ```
-4. Zakładka **Actions → Windows build → Run workflow** zbuduje `0707TV.exe`.
-5. Wydanie z plikiem .exe:
-   ```
-   git tag v1.0.0
-   git push origin v1.0.0
-   ```
-   Plik pojawi się w **Releases**.
-
-Pliki `settings.json` i `decoder.json` są w `.gitignore`, więc Twoje adresy IP i listy kanałów
-nie trafią do repozytorium.
 
 ## Struktura
 
